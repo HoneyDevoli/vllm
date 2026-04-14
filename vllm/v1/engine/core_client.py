@@ -734,6 +734,10 @@ class AsyncMPClient(MPClient):
 
                     if outputs.outputs or outputs.scheduler_stats:
                         outputs_queue.put_nowait(outputs)
+            except asyncio.CancelledError:
+                # Unblock any coroutine awaiting outputs_queue.get() during
+                # shutdown so it raises EngineDeadError instead of hanging.
+                outputs_queue.put_nowait(EngineDeadError())
             except Exception as e:
                 outputs_queue.put_nowait(e)
 
