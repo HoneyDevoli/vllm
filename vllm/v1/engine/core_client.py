@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import contextlib
+import multiprocessing
 import queue
 import uuid
 import weakref
@@ -404,6 +405,10 @@ class MPClient(EngineCoreClient):
             # underlying data.
             self.pending_messages = deque[tuple[zmq.MessageTracker, Any]]()
 
+            # Start monitoring engine core processes for unexpected deaths
+            # (SIGKILL/SIGSEGV/OOM-kill) that bypass the ZMQ dead-marker path.
+            self.start_engine_core_monitor()
+
             success = True
         finally:
             if not success:
@@ -457,6 +462,36 @@ class MPClient(EngineCoreClient):
     def shutdown(self):
         # Terminate background resources.
         self._finalizer()
+
+    def start_engine_core_monitor(self):
+        """Start a daemon thread monitoring engine core processes for
+        unexpected deaths (SIGKILL/SIGSEGV/OOM-kill). Python-level
+        failures inside run_engine_core are already propagated via the
+        ENGINE_CORE_DEAD ZMQ marker; this watchdog handles the cases
+        where no marker can be sent."""
+        core_engines = self.resources.core_engines
+        if not core_engines:
+            return
+        engine_processes = [eng.proc_handle.proc for eng in core_engines]
+        self_ref = weakref.ref(self)
+
+        def monitor_engine_cores():
+            sentinels = [proc.sentinel for proc in engine_processes]
+            died = multiprocessing.connection.wait(sentinels)
+            _self = self_ref()
+            if not _self or _self.resources.engine_dead:
+                return
+            _self.resources.engine_dead = True
+            proc_name = next(proc.name for proc in engine_processes
+                             if proc.sentinel == died[0])
+            logger.error(
+                "Engine core proc %s died unexpectedly, "
+                "shutting down client.", proc_name)
+            _self.shutdown()
+
+        Thread(target=monitor_engine_cores,
+               daemon=True,
+               name="MPClientEngineMonitor").start()
 
     def _format_exception(self, e: Exception) -> Exception:
         """If errored, use EngineDeadError so root cause is clear."""
